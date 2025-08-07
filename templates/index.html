@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Real-Time Object Detection</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.5.4/socket.io.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <!-- Video Background -->
+  <video class="video-background" autoplay muted loop>
+    <source src="/static/background.mp4" type="video/mp4">
+  </video>
+  <div class="video-overlay"></div>
+
+  <header class="header">
+    <div class="logo-container">
+      <img src="/static/image.png" alt="Object Detection Logo">
+    </div>
+    <div class="nav-buttons">
+      <a href="/" class="nav-button">Home</a>
+      <a href="/waste" class="nav-button">Waste</a>
+      <a href="/drowning" class="nav-button">Drowning</a>
+      <a href="/settings" class="nav-button">Settings</a>
+    </div>
+  </header>
+
+  <div class="main-content">
+    <h1 class="title">Real-Time Object Detection</h1>
+    
+    <!-- Input controls -->
+    <div class="input-controls" style="margin-bottom: 20px; text-align: center;">
+      <button id="webcamButton" class="control-button">Use Webcam</button>
+      <input type="file" id="videoInput" accept="video/*" style="display: none;">
+      <button id="videoButton" class="control-button">Upload Video</button>
+      <div id="videoControls" style="display: none; margin-top: 10px;">
+        <button id="playPause">Play/Pause</button>
+        <button id="restart">Restart</button>
+      </div>
+    </div>
+    
+    <!-- Video element for capturing webcam feed -->
+    <video id="video" width="1200" height="750" autoplay muted style="display: none;"></video>
+    <!-- Canvas for output -->
+    <canvas id="canvas" width="1200" height="750"></canvas>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const videoInput = document.getElementById('videoInput');
+    const webcamButton = document.getElementById('webcamButton');
+    const videoButton = document.getElementById('videoButton');
+    const videoControls = document.getElementById('videoControls');
+    const playPauseButton = document.getElementById('playPause');
+    const restartButton = document.getElementById('restart');
+    const socket = io();  // Connect to WebSocket server
+
+    // Set the active model to 'default'
+    socket.emit('set_active_model', { model: 'default' });
+
+    // State variables
+    let boundaryX = 1000;
+    let boundaryPoints = [];
+    let currentDetections = [];
+    let isProcessing = false;
+    let animationId = null;
+    let isWebcam = true;
+    let isPlaying = true;
+
+    // Style the buttons
+    const buttonStyle = `
+      .control-button {
+        background-color: #000000;
+        border: none;
+        color: white;
+        padding: 10px 20px;
+        text-align: center;
+        text-decoration: none;
+        display: inline-block;
+        font-size: 16px;
+        margin: 4px 2px;
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      .control-button:hover {
+        background-color: #00004D;
+      }
+      #playPause, #restart {
+        background-color: #000000;
+        border: none;
+        color: white;
+        padding: 8px 16px;
+        text-align: center;
+        text-decoration: none;
+        display: inline-block;
+        font-size: 14px;
+        margin: 4px 2px;
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      #playPause:hover, #restart:hover {
+        background-color: #00004D;
+      }
+    `;
+
+    // Add styles to document
+    const styleSheet = document.createElement("style");
+    styleSheet.innerText = buttonStyle;
+    document.head.appendChild(styleSheet);
+
+    // Video input button handler
+    videoButton.addEventListener('click', () => {
+        videoInput.click();
+    });
+
+    // Video input change handler
+    videoInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) {
+            const file = e.target.files[0];
+            const videoUrl = URL.createObjectURL(file);
+            
+            // Stop webcam if it's running
+            if (isWebcam && video.srcObject) {
+                const tracks = video.srcObject.getTracks();
+                tracks.forEach(track => track.stop());
+            }
+            
+            // Set up video source
+            video.src = videoUrl;
+            video.srcObject = null;
+            isWebcam = false;
+            videoControls.style.display = 'block';
+            
+            // Set video to loop
+            video.loop = true;
+            
+            // Reset video when it ends
+            video.onended = () => {
+                if (video.loop) {
+                    video.play();
+                } else {
+                    isPlaying = false;
+                    playPauseButton.textContent = 'Play';
+                }
+            };
+
+            // Start playing the video
+            video.play();
+            isPlaying = true;
+            
+            // Clear any existing animation frame
+            if (animationId) {
+                cancelAnimationFrame(animationId);
+            }
+            
+            // Start processing frames
+            renderFrame();
+            processFrame();
+        }
+    });
+
+    // Webcam button handler
+    webcamButton.addEventListener('click', () => {
+        // Stop current video if playing
+        if (!isWebcam) {
+            video.pause();
+            video.src = '';
+            videoControls.style.display = 'none';
+        }
+        
+        // Start webcam
+        navigator.mediaDevices.getUserMedia({ video: true })
+            .then(stream => {
+                video.srcObject = stream;
+                video.play();
+                isWebcam = true;
+                isPlaying = true;
+                
+                // Start processing if not already started
+                if (!animationId) {
+                    renderFrame();
+                    processFrame();
+                }
+            })
+            .catch(err => console.error("Error accessing webcam:", err));
+    });
+
+    // Play/Pause button handler
+    playPauseButton.addEventListener('click', () => {
+        if (isPlaying) {
+            video.pause();
+            playPauseButton.textContent = 'Play';
+        } else {
+            video.play();
+            playPauseButton.textContent = 'Pause';
+            // Restart frame processing if it was paused
+            if (!animationId) {
+                renderFrame();
+            }
+            processFrame();
+        }
+        isPlaying = !isPlaying;
+    });
+
+    // Restart button handler
+    restartButton.addEventListener('click', () => {
+        video.currentTime = 0;
+        if (!isPlaying) {
+            video.play();
+            playPauseButton.textContent = 'Pause';
+            isPlaying = true;
+            // Restart frame processing
+            if (!animationId) {
+                renderFrame();
+            }
+            processFrame();
+        }
+    });
+
+    // Check for saved dimensions in localStorage
+    function loadCanvasDimensions() {
+      let savedWidth = localStorage.getItem('canvasWidth');
+      let savedHeight = localStorage.getItem('canvasHeight');
+
+      if (!savedWidth || !savedHeight) {
+        savedWidth = 1300;
+        savedHeight = 800;
+        localStorage.setItem('canvasWidth', savedWidth);
+        localStorage.setItem('canvasHeight', savedHeight);
+      }
+
+      canvas.width = parseInt(savedWidth);
+      canvas.height = parseInt(savedHeight);
+    }
+
+    loadCanvasDimensions();
+
+    // Function to draw the boundary line(s)
+    function drawBoundary() {
+      ctx.strokeStyle = 'blue';
+      ctx.lineWidth = 2;
+      
+      if (boundaryPoints && boundaryPoints.length > 1) {
+        // Draw polyline if we have multiple points
+        ctx.beginPath();
+        ctx.moveTo(boundaryPoints[0].x, boundaryPoints[0].y);
+        for (let i = 1; i < boundaryPoints.length; i++) {
+          ctx.lineTo(boundaryPoints[i].x, boundaryPoints[i].y);
+        }
+        ctx.stroke();
+      } else {
+        // Draw vertical line as fallback
+        ctx.beginPath();
+        ctx.moveTo(boundaryX, 0);
+        ctx.lineTo(boundaryX, canvas.height);
+        ctx.stroke();
+      }
+    }
+
+    // Function to draw detection boxes
+    function drawDetections() {
+      let isCrossing = false;  // Track if any detection is crossing
+      
+      for (const detection of currentDetections) {
+        const [x1, y1, x2, y2] = detection.coords;
+        const centerX = (x1 + x2) / 2;
+        const isDetectionCrossing = (boundaryPoints.length > 0) 
+          ? (centerX > boundaryPoints.reduce((sum, pt) => sum + pt.x, 0) / boundaryPoints.length)
+          : (centerX > boundaryX);
+        
+        if (isDetectionCrossing) {
+          isCrossing = true;
+        }
+        
+        ctx.strokeStyle = isDetectionCrossing ? 'red' : 'green';
+        ctx.lineWidth = 2;
+        
+        ctx.beginPath();
+        ctx.rect(x1, y1, x2 - x1, y2 - y1);
+        ctx.stroke();
+        
+        ctx.fillStyle = isDetectionCrossing ? 'red' : 'green';
+        ctx.font = '16px Arial';
+        ctx.fillText(isDetectionCrossing ? 'Crossed' : 'OK', x1, y1 - 5);
+      }
+
+      if (isCrossing) {
+        canvas.classList.add('boundary-crossed');
+      } else {
+        canvas.classList.remove('boundary-crossed');
+      }
+    }
+
+    // Function to continuously render the video and annotations
+    function renderFrame() {
+        // Only draw and process if video is playing
+        if (isPlaying) {
+            // Draw the video frame
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            // Draw the boundary
+            drawBoundary();
+            
+            // Draw the detections
+            drawDetections();
+        }
+        
+        // Request the next frame
+        animationId = requestAnimationFrame(renderFrame);
+    }
+
+    // Function to capture frame and send to server for processing
+    function processFrame() {
+        if (isProcessing || !isPlaying) {
+            // If not processing and video is playing, schedule next frame
+            if (!isProcessing && isPlaying) {
+                setTimeout(processFrame, 100);
+            }
+            return;
+        }
+        
+        isProcessing = true;
+        
+        try {
+            // Draw current video frame onto canvas
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            // Convert canvas to base64 image
+            const frameData = canvas.toDataURL('image/jpeg');
+            
+            // Send to server for detection
+            socket.emit('request_detection', frameData);
+        } catch (error) {
+            console.error('Error processing frame:', error);
+            isProcessing = false;
+            if (isPlaying) {
+                setTimeout(processFrame, 100);
+            }
+        }
+    }
+
+    // Socket event handlers
+    socket.on('detection_results', (data) => {
+        currentDetections = data.detections;
+        boundaryX = data.boundary_x;
+        if (data.boundary_points && data.boundary_points.length > 0) {
+            boundaryPoints = data.boundary_points;
+        }
+        
+        isProcessing = false;
+        
+        // Only schedule next frame if video is playing
+        if (isPlaying) {
+            setTimeout(processFrame, 100);
+        }
+    });
+
+    socket.on('current_boundary', (data) => {
+        boundaryX = data.boundary;
+    });
+
+    socket.on('boundary_points_updated', (data) => {
+        boundaryPoints = data.points;
+    });
+
+    // Wait until the video has loaded data before starting
+    video.addEventListener('loadeddata', () => {
+        console.log("Video is ready. Starting processing.");
+        
+        // Start the continuous rendering loop
+        renderFrame();
+        
+        // Start the detection process
+        processFrame();
+    });
+
+    // Start with webcam by default
+    webcamButton.click();
+  </script>
+</body>
+</html>

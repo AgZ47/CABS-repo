@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Settings - Object Detection</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.5.4/socket.io.js"></script>
+    </style>
+    </style>
+</head>
+<body>
+<!-- Video Background -->
+<video class="video-background" autoplay muted loop playsinline>
+  <source src="/static/background.mp4" type="video/mp4">
+</video>
+<div class="video-overlay"></div>
+
+<header class="header">
+  <div class="logo-container">
+    <img src="/static/image.png" alt="Object Detection Logo" />
+  </div>
+  <div class="nav-buttons">
+    <a href="/" class="nav-button">Home</a>
+    <a href="/waste" class="nav-button">Waste</a>
+    <a href="/drowning" class="nav-button">Drowning</a>
+    <a href="/settings" class="nav-button">Settings</a>
+  </div>
+</header>
+
+<div class="main-content1">
+  <div class="settings-container">
+    <h1 class="title">Interactive Boundary Settings</h1>
+    <p class="settings-description">
+      Use the live webcam view below to adjust your boundary. Click to add a
+      point, drag to move, and double‑click to remove a point.
+    </p>
+    <!-- Hidden video element to capture the webcam feed -->
+    <video id="videoFeed" autoplay muted style="display: none;"></video>
+    <!-- Canvas container for better alignment -->
+    <div class="canvas-container">
+      <canvas id="boundaryCanvas" width="1200" height="750" ></canvas>
+    </div>
+    <button id="saveBoundary" class="btn">Save Boundary</button>
+  </div>
+</div>
+
+  <script>
+    const socket = io();
+    const video = document.getElementById("videoFeed");
+    const canvas = document.getElementById("boundaryCanvas");
+    const ctx = canvas.getContext("2d");
+
+    // Array to store the boundary points
+    let boundaryPoints = [];
+    let selectedPointIndex = null;
+    let isDragging = false;
+
+    // Get the webcam stream and set it as the video source
+    navigator.mediaDevices.getUserMedia({ video: true })
+      .then(stream => {
+        video.srcObject = stream;
+        video.play();
+        requestAnimationFrame(updateCanvas);
+      })
+      .catch(err => {
+        console.error("Error accessing webcam:", err);
+      });
+
+    // Update the canvas continuously: draw the live video and overlay the boundary
+    function updateCanvas() {
+      // Draw the live video feed onto the canvas
+      if (video.readyState === video.HAVE_ENOUGH_DATA) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      }
+      // Overlay the boundary points and lines
+      drawBoundary();
+      requestAnimationFrame(updateCanvas);
+    }
+
+    // Draw the boundary polyline and points
+    function drawBoundary() {
+      if (boundaryPoints.length > 0) {
+        ctx.strokeStyle = "red";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(boundaryPoints[0].x, boundaryPoints[0].y);
+        for (let i = 1; i < boundaryPoints.length; i++) {
+          ctx.lineTo(boundaryPoints[i].x, boundaryPoints[i].y);
+        }
+        ctx.stroke();
+      }
+      // Draw each point as a small circle
+      boundaryPoints.forEach(point => {
+        ctx.fillStyle = "blue";
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, 6, 0, 2 * Math.PI);
+        ctx.fill();
+      });
+    }
+
+    // Helper: Get mouse position relative to the canvas
+    function getMousePos(evt) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: evt.clientX - rect.left,
+        y: evt.clientY - rect.top
+      };
+    }
+
+    // On click: add a point if not near an existing point
+    canvas.addEventListener("click", (evt) => {
+      const pos = getMousePos(evt);
+      let nearExisting = false;
+      for (let point of boundaryPoints) {
+        if (Math.hypot(point.x - pos.x, point.y - pos.y) < 10) {
+          nearExisting = true;
+          break;
+        }
+      }
+      if (!nearExisting) {
+        boundaryPoints.push({ x: pos.x, y: pos.y });
+      }
+    });
+
+    // On mousedown: check if we're near a point to start dragging
+    canvas.addEventListener("mousedown", (evt) => {
+      const pos = getMousePos(evt);
+      for (let i = 0; i < boundaryPoints.length; i++) {
+        const point = boundaryPoints[i];
+        if (Math.hypot(point.x - pos.x, point.y - pos.y) < 10) {
+          selectedPointIndex = i;
+          isDragging = true;
+          break;
+        }
+      }
+    });
+
+    // On mousemove: if dragging, update the selected point position
+    canvas.addEventListener("mousemove", (evt) => {
+      if (isDragging && selectedPointIndex !== null) {
+        const pos = getMousePos(evt);
+        boundaryPoints[selectedPointIndex] = { x: pos.x, y: pos.y };
+      }
+    });
+
+    // On mouseup: stop dragging
+    canvas.addEventListener("mouseup", () => {
+      isDragging = false;
+      selectedPointIndex = null;
+    });
+
+    // On double-click: remove the point if clicked near one
+    canvas.addEventListener("dblclick", (evt) => {
+      const pos = getMousePos(evt);
+      for (let i = 0; i < boundaryPoints.length; i++) {
+        const point = boundaryPoints[i];
+        if (Math.hypot(point.x - pos.x, point.y - pos.y) < 10) {
+          boundaryPoints.splice(i, 1);
+          break;
+        }
+      }
+    });
+
+    // When the "Save Boundary" button is clicked, send the boundary points to the backend
+    document.getElementById("saveBoundary").addEventListener("click", () => {
+      console.log("Saving boundary points:", boundaryPoints);
+      socket.emit("update_boundary_points", { points: boundaryPoints });
+      alert("Boundary saved successfully!");
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Drowning Detection</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.5.4/socket.io.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <!-- Video Background -->
+  <video class="video-background" autoplay muted loop>
+    <source src="/static/background.mp4" type="video/mp4">
+  </video>
+  <div class="video-overlay"></div>
+
+  <header class="header">
+    <div class="logo-container">
+      <img src="/static/image.png" alt="Object Detection Logo">
+    </div>
+    <div class="nav-buttons">
+      <a href="/" class="nav-button">Home</a>
+      <a href="/waste" class="nav-button">Waste</a>
+      <a href="/drowning" class="nav-button">Drowning</a>
+      <a href="/settings" class="nav-button">Settings</a>
+    </div>
+  </header>
+
+  <div class="main-content">
+    <h1 class="title">Drowning Detection</h1>
+    
+    <!-- Input controls -->
+    <div class="input-controls" style="margin-bottom: 20px; text-align: center;">
+      <button id="webcamButton" class="control-button">Use Webcam</button>
+      <input type="file" id="videoInput" accept="video/*" style="display: none;">
+      <button id="videoButton" class="control-button">Upload Video</button>
+      <div id="videoControls" style="display: none; margin-top: 10px;">
+        <button id="playPause">Play/Pause</button>
+        <button id="restart">Restart</button>
+      </div>
+    </div>
+    
+    <!-- Video element for capturing webcam feed or playing video file -->
+    <video id="video" width="1200" height="750" autoplay muted style="display: none;"></video>
+    <!-- Canvas for output -->
+    <canvas id="canvas" width="1200" height="750"></canvas>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const videoInput = document.getElementById('videoInput');
+    const webcamButton = document.getElementById('webcamButton');
+    const videoButton = document.getElementById('videoButton');
+    const videoControls = document.getElementById('videoControls');
+    const playPauseButton = document.getElementById('playPause');
+    const restartButton = document.getElementById('restart');
+    
+    // Configure Socket.IO with explicit options
+    const socket = io({
+        transports: ['websocket', 'polling'],
+        reconnection: true,
+        reconnectionAttempts: 5,
+        reconnectionDelay: 1000,
+        reconnectionDelayMax: 5000,
+        timeout: 20000,
+        forceNew: true,
+        autoConnect: true
+    });
+
+    // Set the active model to 'drowning' immediately
+    socket.emit('set_active_model', { model: 'drowning' });
+
+    // State variables
+    let boundaryX = 1000;
+    let boundaryPoints = [];
+    let currentDetections = [];
+    let drowningProbability = null;
+    let isProcessing = false;
+    let animationId = null;
+    let alertTimeout = null;
+    let isWebcam = true;
+    let isPlaying = true;
+
+    // Style the buttons
+    const buttonStyle = `
+      .control-button {
+        background-color: #000000;
+        border: none;
+        color: white;
+        padding: 10px 20px;
+        text-align: center;
+        text-decoration: none;
+        display: inline-block;
+        font-size: 16px;
+        margin: 4px 2px;
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      .control-button:hover {
+        background-color: #00004D;
+      }
+      #playPause, #restart {
+        background-color: #000000;
+        border: none;
+        color: white;
+        padding: 8px 16px;
+        text-align: center;
+        text-decoration: none;
+        display: inline-block;
+        font-size: 14px;
+        margin: 4px 2px;
+        cursor: pointer;
+        border-radius: 4px;
+      }
+      #playPause:hover, #restart:hover {
+        background-color: #00004D;
+      }
+    `;
+
+    // Add styles to document
+    const styleSheet = document.createElement("style");
+    styleSheet.innerText = buttonStyle;
+    document.head.appendChild(styleSheet);
+
+    // Video input button handler
+    videoButton.addEventListener('click', () => {
+        videoInput.click();
+    });
+
+    // Video input change handler
+    videoInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) {
+            const file = e.target.files[0];
+            const videoUrl = URL.createObjectURL(file);
+            
+            // Stop webcam if it's running
+            if (isWebcam && video.srcObject) {
+                const tracks = video.srcObject.getTracks();
+                tracks.forEach(track => track.stop());
+            }
+            
+            // Set up video source
+            video.src = videoUrl;
+            video.srcObject = null;
+            isWebcam = false;
+            videoControls.style.display = 'block';
+            
+            // Set video to loop
+            video.loop = true;
+            
+            // Reset video when it ends
+            video.onended = () => {
+                if (video.loop) {
+                    video.play();
+                } else {
+                    isPlaying = false;
+                    playPauseButton.textContent = 'Play';
+                }
+            };
+
+            // Start playing the video
+            video.play();
+            isPlaying = true;
+            
+            // Clear any existing animation frame
+            if (animationId) {
+                cancelAnimationFrame(animationId);
+            }
+            
+            // Start processing frames
+            renderFrame();
+            processFrame();
+        }
+    });
+
+    // Webcam button handler
+    webcamButton.addEventListener('click', () => {
+        // Stop current video if playing
+        if (!isWebcam) {
+            video.pause();
+            video.src = '';
+            videoControls.style.display = 'none';
+        }
+        
+        // Start webcam
+        navigator.mediaDevices.getUserMedia({ video: true })
+            .then(stream => {
+                video.srcObject = stream;
+                video.play();
+                isWebcam = true;
+                isPlaying = true;
+            })
+            .catch(err => console.error("Error accessing webcam:", err));
+    });
+
+    // Play/Pause button handler
+    playPauseButton.addEventListener('click', () => {
+        if (isPlaying) {
+            video.pause();
+            playPauseButton.textContent = 'Play';
+        } else {
+            video.play();
+            playPauseButton.textContent = 'Pause';
+            // Restart frame processing if it was paused
+            if (!animationId) {
+                renderFrame();
+            }
+            processFrame();
+        }
+        isPlaying = !isPlaying;
+    });
+
+    // Restart button handler
+    restartButton.addEventListener('click', () => {
+        video.currentTime = 0;
+        if (!isPlaying) {
+            video.play();
+            playPauseButton.textContent = 'Pause';
+            isPlaying = true;
+            // Restart frame processing
+            if (!animationId) {
+                renderFrame();
+            }
+            processFrame();
+        }
+    });
+
+    // Check for saved dimensions in localStorage
+    function loadCanvasDimensions() {
+      let savedWidth = localStorage.getItem('canvasWidth');
+      let savedHeight = localStorage.getItem('canvasHeight');
+
+      // Set new default values if nothing is stored
+      if (!savedWidth || !savedHeight) {
+        savedWidth = 1300; // Change this to your new default width
+        savedHeight = 800; // Change this to your new default height
+
+        // Save to localStorage for persistence
+        localStorage.setItem('canvasWidth', savedWidth);
+        localStorage.setItem('canvasHeight', savedHeight);
+      }
+
+      // Apply the dimensions
+      canvas.width = parseInt(savedWidth);
+      canvas.height = parseInt(savedHeight);
+    }
+
+    // Call the function when the page loads
+    loadCanvasDimensions();
+
+    // Function to draw detection boxes
+    function drawDetections() {
+      for (const detection of currentDetections) {
+        const [x1, y1, x2, y2] = detection.coords;
+        
+        // Draw rectangle with a standard color (red for danger)
+        ctx.strokeStyle = 'red';
+        ctx.lineWidth = 2;
+        
+        // Draw rectangle
+        ctx.beginPath();
+        ctx.rect(x1, y1, x2 - x1, y2 - y1);
+        ctx.stroke();
+        
+        // Draw class ID and confidence
+        ctx.fillStyle = 'red';
+        ctx.font = '16px Arial';
+        const confidence = Math.round(detection.confidence * 100);
+        ctx.fillText(`Person in Water: ${confidence}%`, x1, y1 - 5);
+      }
+
+      // Draw drowning probability if available
+      if (drowningProbability !== null) {
+        // Draw background for better visibility
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+        ctx.fillRect(10, 10, 300, 40);
+        
+        // Draw probability text
+        ctx.fillStyle = drowningProbability > 0.7 ? 'red' : 'yellow';
+        ctx.font = 'bold 24px Arial';
+        ctx.fillText(`Drowning Risk: ${Math.round(drowningProbability * 100)}%`, 15, 35);
+        
+        // Draw warning if high risk
+        if (drowningProbability > 0.7) {
+          ctx.fillStyle = 'red';
+          ctx.font = 'bold 20px Arial';
+          ctx.fillText('HIGH RISK - Immediate Action Required!', 15, 65);
+        }
+      }
+    }
+
+    // Function to continuously render the video and annotations
+    function renderFrame() {
+        // Only draw and process if video is playing
+        if (isPlaying) {
+            // Draw the video frame
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            // Draw the detections
+            drawDetections();
+        }
+        
+        // Request the next frame
+        animationId = requestAnimationFrame(renderFrame);
+    }
+
+    // Function to capture frame and send to server for processing
+    function processFrame() {
+        if (isProcessing || !isPlaying) {
+            // If not processing and video is playing, schedule next frame
+            if (!isProcessing && isPlaying) {
+                setTimeout(processFrame, 100);
+            }
+            return;
+        }
+        
+        isProcessing = true;
+        
+        try {
+            // Draw current video frame onto canvas
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            
+            // Convert canvas to base64 image
+            const frameData = canvas.toDataURL('image/jpeg');
+            
+            // Send to server for detection
+            console.log('Sending frame for detection...');
+            socket.emit('request_detection', frameData);
+        } catch (error) {
+            console.error('Error processing frame:', error);
+            isProcessing = false;
+            if (isPlaying) {
+                setTimeout(processFrame, 100);
+            }
+        }
+    }
+
+    // Function to show alert
+    function showAlert(message) {
+        // Clear any existing alert
+        if (alertTimeout) {
+            clearTimeout(alertTimeout);
+        }
+
+        console.log("SHOWING ALERT: " + message);
+
+        // Create alert element if it doesn't exist
+        let alertElement = document.getElementById('alert-overlay');
+        if (!alertElement) {
+            alertElement = document.createElement('div');
+            alertElement.id = 'alert-overlay';
+            alertElement.style.cssText = `
+                position: fixed;
+                top: 50%;
+                left: 50%;
+                transform: translate(-50%, -50%);
+                background-color: rgba(255, 0, 0, 0.9);
+                color: white;
+                padding: 30px;
+                border-radius: 10px;
+                font-size: 32px;
+                font-weight: bold;
+                text-align: center;
+                z-index: 9999;
+                box-shadow: 0 0 40px rgba(255, 0, 0, 0.8);
+                border: 4px solid white;
+            `;
+            document.body.appendChild(alertElement);
+        }
+
+        // Show alert
+        alertElement.textContent = message;
+        alertElement.style.display = 'block';
+
+        // Hide alert after 8 seconds
+        alertTimeout = setTimeout(() => {
+            alertElement.style.display = 'none';
+        }, 8000);
+    }
+
+    // Socket event handlers
+    socket.on('detection_results', (data) => {
+        console.log('Received detection results:', data);
+        currentDetections = data.detections;
+        drowningProbability = data.drowning_probability;
+        
+        isProcessing = false;
+        
+        // Only schedule next frame if video is playing
+        if (isPlaying) {
+            setTimeout(processFrame, 100);
+        }
+    });
+
+    socket.on('detection_alert', (data) => {
+      console.log('ALERT RECEIVED:', data);
+      showAlert('⚠️ HIGH RISK: Potential Drowning Detected! ⚠️');
+    });
+
+    // Wait until the video has loaded data before starting
+    video.addEventListener('loadeddata', () => {
+        console.log("Video is ready. Starting processing.");
+        
+        // Start the continuous rendering loop
+        renderFrame();
+        
+        // Start the detection process
+        processFrame();
+    });
+
+    // Start with webcam by default
+    webcamButton.click();
+  </script>
+</body>
+</html> 
